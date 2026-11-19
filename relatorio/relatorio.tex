@@ -1,0 +1,469 @@
+\documentclass[aps,pre,twocolumn,10pt,nofootinbib]{revtex4-2}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[brazil]{babel}
+\usepackage{graphicx,amsmath,booktabs,hyperref}
+\graphicspath{{figuras/}}
+
+\begin{document}
+\title{Mini-projeto 02: classificação com métodos tradicionais II}
+\author{Lucas Severino}
+\date{\today}
+\begin{abstract}
+Aplicamos árvore de decisão, floresta aleatória e XGBoost às mesmas bases
+e divisões do mini-projeto 01: o indicador de diabetes do CDC (binário,
+13,9\% de positivos) e a expressão de 77 proteínas em 72 camundongos (8
+classes). No conjunto de proteínas, a árvore única sobreajusta ($F_1$ 0,87
+no treino e 0,55 no teste) e muda de forma entre reamostragens; a floresta
+eleva o $F_1$ de teste para 0,60 e o XGBoost para 0,68, ainda abaixo da
+regressão logística do 01 (0,75). Modelos por fator mostram que o gargalo
+é o tratamento: o comportamento é acertado em todos os animais, mas a
+memantina fica pouco acima do acaso. No CDC, os três métodos empatam na prática
+com a regressão logística do 01 ($F_1$ entre 0,42 e 0,45), mas a floresta
+custa 26~s de treino, o XGBoost 3~s e a regressão logística 0,1~s.
+\end{abstract}
+\maketitle
+
+Código: \url{https://github.com/lucasst28/arvores-rf-xgboost}.
+Os resultados são reproduzidos pelos notebooks \texttt{cdc.ipynb} e
+\texttt{mice.ipynb}.
+
+\section{Dados e protocolo}
+
+Usamos as bases, as divisões e as métricas do mini-projeto 01. O
+\textit{CDC Diabetes Health Indicators} (OpenML 46841) tem 253\,680
+respostas, 21 atributos inteiros e 13,9\% de casos de diabetes; a divisão é
+estratificada, com 202\,944 respostas no treino e 50\,736 no teste. O
+\textit{Mice Protein Expression}~\cite{higuera2015} tem 1\,080 medições (15
+por animal) de 77 proteínas em 72 camundongos, com 8 classes que combinam
+genótipo, estímulo e tratamento; treino e teste são separados \emph{por
+animal} (\texttt{StratifiedGroupKFold}), com 57 animais (855 medições) no
+treino e 15 (225) no teste, porque as réplicas de um mesmo animal são quase
+idênticas. Os faltantes (1,7\%) são preenchidos pela mediana do treino.
+
+Os hiperparâmetros são escolhidos por validação cruzada de 5 dobras, apenas
+no treino (por animal no Mice), maximizando o $F_1$ macro, como no 01. As
+árvores comparam limiares de um atributo por vez e não dependem da escala,
+por isso não há padronização. No CDC, pelo 01, sabemos que sem pesos os
+modelos quase só respondem ``sem diabetes''; aqui usamos apenas as versões
+balanceadas: \texttt{class\_weight=balanced} na árvore e na floresta e
+\texttt{scale\_pos\_weight} $=6{,}18$ (negativos/positivos no treino) no
+XGBoost. Reportamos acurácia, precisão, revocação e $F_1$ (da classe
+diabetes no CDC; médias macro no Mice) e as matrizes de confusão. Usamos o
+scikit-learn~\cite{sklearn} e o pacote \texttt{xgboost}~\cite{chen2016}.
+
+\section{Árvore de decisão}
+\subsection{Sobre o método}
+Em cada nó interno, a árvore testa um atributo $x_j$ contra um limiar $t$:
+amostras que satisfazem $x_j \le t$ seguem para um filho, e as demais vão
+para o outro. A construção avança de cima para baixo e é gulosa, pois a
+decisão tomada em cada etapa considera o melhor corte disponível naquele
+nó, sem revisar as escolhas anteriores. Para comparar os cortes, mede-se o
+grau de mistura das classes antes e depois da divisão. Se $p_k$ representa
+a fração da classe $k$ no nó, duas medidas usuais dessa impureza são
+\begin{equation}
+G = 1-\sum_k p_k^2, \qquad H = -\sum_k p_k \log_2 p_k ,
+\end{equation}
+o índice de Gini e a entropia. As duas medidas são menores quando as
+observações pertencem predominantemente a uma classe e maiores quando há
+maior mistura. Para cada corte candidato, calcula-se o ganho
+$I(\text{pai}) - \sum_f \tfrac{n_f}{n} I(f)$; o fator $n_f/n$ pondera a
+impureza de cada filho pela parcela de amostras que recebeu. A árvore
+escolhe o corte com maior redução da impureza ponderada. O crescimento
+termina quando o nó já não contém mistura, quando algum limite de
+crescimento é alcançado ou quando não resta uma divisão admissível. A folha
+retorna a classe com maior peso entre as observações que chegaram até ela;
+no CDC, esse peso incorpora \texttt{class\_weight}, portanto a contagem usada
+na decisão é ponderada pelas classes, e não apenas a frequência bruta. As
+probabilidades associadas à folha seguem a proporção desses pesos entre as
+classes.
+
+\paragraph{(i) Caixa branca.} A árvore é legível porque cada nó testa
+diretamente um dos atributos originais contra um valor de corte explícito.
+Assim, é possível acompanhar quais condições conduziram a uma folha. Usamos três formas de inspeção: \texttt{plot\_tree}, que gera o
+diagrama da árvore apresentado na Fig.~\ref{fig:arvore};
+\texttt{export\_text}, que lista os testes e seus ramos em formato textual;
+e as importâncias dos atributos, que somam a redução de impureza associada
+aos cortes feitos com cada variável.
+
+\paragraph{(ii) Memorização.} Quando a árvore ganha profundidade demais,
+ela passa a separar também particularidades da amostra e ruídos que não se
+repetem em novos dados. Isso acontece porque os cortes sucessivos deixam
+cada folha responsável por um conjunto cada vez menor de medições, podendo
+ajustar o treino quase individualmente. Uma árvore binária de profundidade
+$d$ comporta até $2^d$ folhas; no Mice, profundidade 10 já permite 1\,024
+folhas, número superior às 855 medições disponíveis no treino. Esse é um
+limite teórico de capacidade, não uma afirmação de que todas as folhas
+serão ocupadas. O controle é distribuído por vários hiperparâmetros:
+\texttt{max\_depth} restringe o número de níveis;
+\texttt{min\_samples\_split} exige um mínimo de observações para abrir um
+nó; \texttt{min\_samples\_leaf} impede folhas com poucos exemplos;
+\texttt{max\_leaf\_nodes} fixa um teto para a quantidade de folhas; e
+\texttt{ccp\_alpha} remove partes da árvore cuja contribuição não compensa
+sua complexidade.
+
+\paragraph{(iii) Instabilidade.} Em um nó, dois cortes podem apresentar
+ganhos quase iguais. Nesse caso, uma alteração pequena na amostra pode
+inverter a ordem entre eles e fazer a árvore escolher o outro corte. A
+mudança não fica restrita àquele ponto: como cada ramo passa a receber um
+conjunto diferente de observações, toda a subárvore construída a partir
+dali também pode assumir outra estrutura. Árvores ajustadas a reamostragens
+próximas acabam, portanto, com previsões distintas, o que caracteriza
+variância alta e motiva o uso de uma floresta.
+
+\subsection{Experimento}
+A grade testou \texttt{criterion} $\in$ \{gini, entropia\} e
+\texttt{max\_depth} $\in$ \{2, 3, 4, 5, 7, 10, (15), sem limite\}. No Mice,
+a validação escolheu gini com profundidade 5 ($F_1$ de validação 0,447). A
+raiz, \texttt{SOD1} $\le 0{,}42$, separa quase perfeitamente as classes do
+estímulo condicionado (CS) das não condicionadas (SC), e a SOD1 é também a
+proteína mais importante (27,6\% da redução de impureza), seguida de pPKCG
+e APP. SOD1 e APP são produtos de genes triplicados no modelo Ts65Dn, e a
+SOD1 já liderava o ranking de informação mútua do 01.
+
+\begin{figure*}[t]
+\includegraphics[width=0.85\textwidth]{mice_arvore.png}
+\caption{Mice Protein: os dois primeiros níveis da árvore escolhida
+(profundidade 5, 26 folhas). Cada nó mostra o corte, a impureza de Gini, o
+número de medições e a contagem por classe.}
+\label{fig:arvore}
+\end{figure*}
+
+\begin{figure*}[t]
+\includegraphics[width=0.32\textwidth]{mice_arvore_profundidade.png}\hfill
+\includegraphics[width=0.32\textwidth]{mice_floresta_arvores.png}\hfill
+\includegraphics[width=0.32\textwidth]{cdc_floresta_arvores.png}
+\caption{Esquerda: Mice, $F_1$ macro de treino e de validação da árvore em
+função da profundidade máxima. Centro: Mice, $F_1$ macro da floresta em
+função do número de árvores, com os demais hiperparâmetros fixos no melhor
+valor. Direita: o mesmo no CDC ($F_1$ da classe diabetes, só treino e
+teste, pois a validação cruzada de cada ponto levaria minutos).}
+\label{fig:curvas}
+\end{figure*}
+
+O sobreajuste é claro no Mice (Tab.~\ref{tab:mice}): $F_1$ de 0,865 no
+treino e 0,552 no teste. A curva de profundidade (Fig.~\ref{fig:curvas},
+esquerda) mostra a memorização da propriedade (ii): o $F_1$ de treino chega
+a 1,00 a partir da profundidade 10, enquanto a validação tem pico de 0,45 na
+profundidade 5 e cai para 0,38. Para testar a propriedade (iii),
+reajustamos a árvore em 5 reamostragens \textit{bootstrap} do treino. A raiz
+foi sempre a SOD1, que domina a separação CS/SC, mas os nós seguintes
+mudaram (a terceira proteína mais importante foi APP, pCAMKII ou AKT) e o
+$F_1$ de teste variou de 0,43 a 0,57, uma faixa de 14 pontos causada apenas
+por mudar a amostra de treino.
+
+No CDC, a validação escolheu a árvore mais rasa da grade (gini,
+profundidade 2), com $F_1$ de 0,419 no treino e 0,416 no teste: não há
+sobreajuste. A árvore tem 4 folhas e só uma prevê diabetes; na prática, é
+uma regra: diabetes se há pressão alta (\texttt{HighBP} $=1$) e a saúde
+geral é regular ou pior (\texttt{GenHlth} $\ge 3$). Com duas perguntas, ela
+fica a 2,5 pontos da regressão logística balanceada do 01, que usa os 21
+atributos ($F_1$ 0,441). Árvores mais fundas não ajudaram: sem limite, o
+$F_1$ macro de treino vai a 0,99 e o de validação cai para 0,59.
+
+\begin{table}[t]
+\caption{Mice Protein: métricas macro de treino (855 medições) e de teste
+(225 medições, 15 animais). A última linha repete a regressão logística do
+mini-projeto 01.}
+\label{tab:mice}
+\begin{ruledtabular}
+\begin{tabular}{llcccc}
+Modelo & Conjunto & Acur. & P & R & $F_1$ \\
+\hline
+Árvore       & treino & 0,864 & 0,875 & 0,862 & 0,865 \\
+             & teste  & 0,591 & 0,558 & 0,571 & 0,552 \\
+\hline
+Floresta     & treino & 1,000 & 1,000 & 1,000 & 1,000 \\
+             & teste  & 0,653 & 0,622 & 0,613 & 0,603 \\
+\hline
+XGBoost      & treino & 1,000 & 1,000 & 1,000 & 1,000 \\
+             & teste  & 0,724 & 0,679 & 0,683 & 0,677 \\
+\hline
+Reg. log. (01) & teste & 0,773 & 0,798 & 0,762 & 0,749 \\
+\end{tabular}
+\end{ruledtabular}
+\end{table}
+
+\begin{table}[t]
+\caption{CDC (modelos balanceados): métricas da classe diabetes no treino
+(202\,944) e no teste (50\,736). A última linha é a regressão logística
+balanceada do 01 ($C=0{,}01$), retreinada aqui.}
+\label{tab:cdc}
+\begin{ruledtabular}
+\begin{tabular}{llcccc}
+Modelo & Conjunto & Acur. & P & R & $F_1$ \\
+\hline
+Árvore       & treino & 0,763 & 0,318 & 0,611 & 0,419 \\
+             & teste  & 0,763 & 0,316 & 0,605 & 0,416 \\
+\hline
+Floresta     & treino & 0,905 & 0,597 & 0,984 & 0,743 \\
+             & teste  & 0,791 & 0,355 & 0,615 & 0,450 \\
+\hline
+XGBoost      & treino & 0,741 & 0,329 & 0,829 & 0,471 \\
+             & teste  & 0,728 & 0,310 & 0,781 & 0,444 \\
+\hline
+Reg. log. (01) & teste & 0,731 & 0,311 & 0,761 & 0,441 \\
+\end{tabular}
+\end{ruledtabular}
+\end{table}
+
+\section{Floresta aleatória}
+\subsection{Sobre o método}
+A floresta aleatória~\cite{breiman2001} reúne $B$ árvores e, na
+classificação, calcula a média das probabilidades de classe produzidas por
+elas; a previsão final corresponde à maior probabilidade média. A
+aleatoriedade entra em dois momentos. Primeiro, cada árvore recebe uma
+amostra \textit{bootstrap}: sorteiam-se, com reposição, tantas linhas
+quantas existem no treino. Por isso, uma amostra desse tipo contém em média
+cerca de 63\% das linhas distintas, deixando aproximadamente 37\% das
+linhas originais de fora. Segundo, em cada nó, o algoritmo sorteia quais
+atributos podem concorrer ao corte, limitando a busca a
+\texttt{max\_features}. Essas escolhas atacam a variância da árvore única.
+Se a variância de cada árvore é $\sigma^2$ e a correlação entre pares é
+$\rho$, a variância da média de $B$ árvores é
+\begin{equation}
+\rho\,\sigma^2 + \frac{1-\rho}{B}\,\sigma^2 .
+\end{equation}
+O termo $\rho\,\sigma^2$ representa a parcela compartilhada pelas árvores,
+que permanece mesmo quando $B$ cresce; já
+$(1-\rho)\sigma^2/B$ é a parcela que diminui com o tamanho do conjunto.
+Aumentar $B$ reduz esse segundo componente, mas não resolve sozinho o
+primeiro: é preciso também diminuir $\rho$. No Mice, por exemplo, a SOD1 é
+um sinal muito forte. Se todas as árvores pudessem avaliar as 77 proteínas
+em cada nó, tenderiam a escolher cortes semelhantes envolvendo SOD1. Ao
+sortear apenas parte das variáveis, a floresta deixa essa proteína fora da
+lista de candidatas em muitos nós e abre espaço para cortes com APP, pPKCG
+e outras proteínas, tornando as árvores menos parecidas. Como cada árvore
+pode crescer profundamente e a combinação atenua a variância, o método
+costuma exigir menos ajuste fino. Há ainda vantagens práticas: as árvores
+são independentes e podem ser treinadas em paralelo; o desempenho tende a
+ser pouco sensível a pequenas mudanças nos hiperparâmetros; não é preciso
+padronizar os atributos; as importâncias permitem examinar o uso das
+variáveis; e as linhas que ficaram fora de cada amostra \textit{bootstrap}
+fornecem uma estimativa de erro \textit{out-of-bag}. A contrapartida é
+perder a leitura de uma árvore só.
+
+\subsection{Experimento}
+O \texttt{RandomizedSearchCV} sorteou 30 combinações da grade
+\texttt{n\_estimators} $\in$ \{100, 200, 300, 500\}, \texttt{max\_depth}
+$\in$ \{5, 10, 20, sem limite\}, \texttt{max\_features} $\in$ \{sqrt,
+log2, 0,3, 0,5\} e \texttt{min\_samples\_leaf} $\in$ \{1, 2, 5, 10\}, com a
+mesma validação da árvore. No Mice, a melhor foi 300 árvores, profundidade
+20, \texttt{max\_features} $=0{,}5$ e folhas de 1 exemplo ($F_1$ de
+validação $0{,}524 \pm 0{,}065$); no CDC, 300 árvores sem limite de
+profundidade, \texttt{sqrt} e folhas de 2 ($0{,}664 \pm 0{,}002$).
+
+As árvores da floresta são profundas e decoram o treino: $F_1$ de 1,00 no
+Mice e 0,743 no CDC (revocação de 98,4\% no treino contra 61,5\% no teste).
+A distância entre treino e teste é grande nas duas bases, mas,
+diferentemente da árvore única, isso não piora o teste: no Mice, o $F_1$
+sobe de 0,552 para 0,603, e no CDC de 0,416 para 0,450. Na floresta, o
+acerto no treino mede a memorização de cada árvore, e não a capacidade de
+generalizar, que vem da média.
+
+O efeito do sorteio de atributos aparece nas importâncias do Mice. A árvore
+usa 21 das 77 proteínas, e 4 delas somam metade da importância (13 somam
+90\%). A floresta usa todas as 77 e precisa de 11 para chegar à metade (49
+para 90\%), e a parcela da SOD1 cai de 27,6\% para 13,2\%: com
+\texttt{max\_features} $=0{,}5$, a SOD1 fica fora de cerca de metade dos
+nós, e as árvores são obrigadas a usar outras proteínas. É essa diversidade
+que reduz a correlação $\rho$ da Eq.~(2).
+
+Partimos da configuração vencedora da busca e aumentamos o tamanho da
+floresta de 1 até 500 árvores por meio de \texttt{n\_estimators}, sem
+modificar os demais valores escolhidos (Fig.~\ref{fig:curvas}, centro e
+direita); nas duas bases, o ganho se estabiliza por volta de 50 árvores. No
+Mice, o $F_1$ de validação passa de 0,35
+com 1 árvore para 0,52 com 50 e fica entre 0,52 e 0,53 até 500, dentro do
+desvio entre as dobras; o de teste estabiliza em 0,60. No CDC, o $F_1$ de
+teste vai de 0,36 a 0,45 com 50 árvores e não muda mais. Acima disso, mais
+árvores só aumentam o custo; isso é o esperado pela Eq.~(2): o termo
+$(1-\rho)\sigma^2/B$ já é desprezível e sobra a parte correlacionada.
+
+\section{XGBoost}
+\subsection{Sobre o método}
+O XGBoost~\cite{chen2016} constrói um modelo aditivo: a cada etapa, uma
+nova árvore é acrescentada à soma atual
+$F_M(x) = \sum_{m=1}^{M} \eta\, f_m(x)$. A escolha dessa árvore busca a
+maior redução possível da função objetivo naquele passo. Para orientar a
+construção, o algoritmo calcula a primeira derivada da perda (gradiente) e
+a segunda derivada (curvatura ou Hessiana) em relação às predições atuais.
+Exemplos mal classificados, ou cuja previsão atual destoa do rótulo,
+tendem a apresentar gradientes de maior magnitude; a curvatura informa como
+a perda varia nessa região e também entra no cálculo dos cortes e dos
+valores das folhas. A
+árvore adicionada é escolhida pela minimização de
+\begin{equation}
+\sum_i \ell\bigl(y_i,\,F_{m-1}(x_i) + f_m(x_i)\bigr)
++ \gamma T + \tfrac12 \lambda \lVert w \rVert^2 ,
+\end{equation}
+em que $T$ representa o número de folhas e $w$ reúne os valores previstos
+nessas folhas. O termo $\gamma T$ penaliza a criação de folhas adicionais,
+enquanto $\lambda$ aplica uma penalização L2 aos seus valores; ambos
+limitam a complexidade do modelo. Depois de ajustada, cada árvore entra na
+soma multiplicada por $\eta$ (\texttt{learning\_rate}); valores menores
+produzem atualizações mais graduais. Já \texttt{subsample} define a fração
+das linhas usada na construção de cada árvore, introduzindo uma
+aleatoriedade adicional que também ajuda a regularizar o ajuste.
+
+A diferença em relação à floresta está tanto na dependência entre as
+árvores quanto no objetivo da combinação. Na floresta, árvores profundas
+são ajustadas separadamente e a média de suas probabilidades reduz a
+\emph{variância}. No \textit{boosting}, cada árvore é construída a partir
+das predições acumuladas até então; por isso, as árvores são dependentes,
+em geral rasas, e suas contribuições são somadas para reduzir o
+\emph{viés}. Essa distinção também aparece ao aumentar o \textit{ensemble}: na
+floresta, acrescentar árvores costuma apenas estabilizar a média, sem
+produzir o sobreajuste progressivo associado ao aumento das rodadas; no
+\textit{boosting}, rodadas adicionais podem adaptar o modelo também ao
+ruído dos dados. Por isso, o número de árvores, $\eta$ e a profundidade
+precisam ser escolhidos em conjunto para controlar o sobreajuste.
+
+\subsection{Experimento}
+A busca aleatória (30 combinações) usou \texttt{n\_estimators} $\in$ \{100,
+300, 500\}, \texttt{learning\_rate} $\in$ \{0,01, 0,05, 0,1, 0,3\},
+\texttt{max\_depth} $\in$ \{2, 3, 4, 6\} e \texttt{subsample} $\in$ \{0,6,
+0,8, 1,0\}. No Mice, escolheu 500 árvores de profundidade 2, $\eta=0{,}1$ e
+\texttt{subsample} $=0{,}6$ ($F_1$ de validação $0{,}548 \pm 0{,}090$); no
+CDC, 500 árvores de profundidade 6, $\eta=0{,}05$ e \texttt{subsample}
+$=0{,}6$ ($0{,}633 \pm 0{,}003$). As árvores escolhidas no Mice são muito
+mais rasas que as da floresta (2 contra 20), como prevê a diferença entre
+os métodos.
+
+No Mice, o XGBoost também acerta todo o treino e é o melhor dos três no
+teste ($F_1$ 0,677, Tab.~\ref{tab:mice}). No CDC, quase não sobreajusta
+($F_1$ 0,471 no treino e 0,444 no teste), bem menos que a floresta, e é o
+que mais encontra diabéticos (revocação de 0,781). As matrizes de confusão
+dos três modelos nas duas bases estão no repositório.
+
+\paragraph{Qual fator é difícil?} A classe do Mice junta três fatores
+binários. Para entender o que limita o $F_1$ de 8 classes, treinamos um
+XGBoost para cada fator, com a mesma busca e a mesma divisão por animal
+(Tab.~\ref{tab:fatores}). O comportamento (CS/SC) é trivial: os 15 animais
+do teste são acertados, e a SOD1 sozinha responde por 61\% da importância,
+o mesmo corte da raiz da árvore. O genótipo fica no meio, guiado pela APP.
+O tratamento é o gargalo: $F_1$ de validação de 0,63, com desvio de 0,11,
+pouco acima do acaso (0,5), e nenhuma proteína se destaca. Detectar a
+memantina pelas proteínas é o que torna o problema difícil, o que explica
+a confusão entre \texttt{c-CS-m} e \texttt{c-CS-s} já observada no 01.
+
+\begin{table}[t]
+\caption{Mice: XGBoost treinado para cada fator da classe (binário), com a
+mesma divisão por animal. $F_1$ macro; o treino é 1,00 nos três.}
+\label{tab:fatores}
+\begin{ruledtabular}
+\begin{tabular}{lccl}
+Fator & $F_1$ VC & $F_1$ teste & Top 3 proteínas \\
+\hline
+Comport. & $0{,}994 \pm 0{,}008$ & 1,000 & SOD1, ERK, ITSN1 \\
+Genótipo      & $0{,}823 \pm 0{,}044$ & 0,791 & APP, AMPKA, Tau \\
+Tratamento    & $0{,}626 \pm 0{,}110$ & 0,667 & pNR1, pPKCG, AMPKA \\
+\end{tabular}
+\end{ruledtabular}
+\end{table}
+
+\section{XGBoost contra floresta aleatória}
+
+\begin{table}[t]
+\caption{$F_1$ de teste com intervalo de 95\% por
+\textit{bootstrap}~\cite{efron1993} (1\,000 reamostragens; por animal no
+Mice, por pessoa no CDC), intervalo da diferença pareada e tempo de um
+ajuste do melhor modelo com 1 núcleo. LR: regressão logística balanceada
+do 01.}
+\label{tab:cmp}
+\begin{ruledtabular}
+\begin{tabular}{llcc}
+Base & Modelo / diferença & $F_1$ teste [IC 95\%] & Treino \\
+\hline
+Mice & Floresta & 0,603 [0,398; 0,827] & 1,8~s \\
+     & XGBoost  & 0,677 [0,504; 0,889] & 1,0~s \\
+     & XGB $-$ Floresta & [$+0{,}004$; $+0{,}197$] & \\
+\hline
+CDC  & Floresta & 0,450 [0,442; 0,459] & 25,9~s \\
+     & XGBoost  & 0,444 [0,437; 0,452] & 3,2~s \\
+     & LR (01)  & 0,441 [0,434; 0,449] & 0,1~s \\
+     & XGB $-$ Floresta & [$-0{,}012$; $-0{,}0001$] & \\
+     & Floresta $-$ LR  & [$+0{,}003$; $+0{,}015$] & \\
+     & XGB $-$ LR       & [$-0{,}001$; $+0{,}006$] & \\
+\end{tabular}
+\end{ruledtabular}
+\end{table}
+
+A Tab.~\ref{tab:cmp} compara os melhores modelos com as mesmas métricas e
+o mesmo \textit{bootstrap} pareado do 01: os modelos são avaliados nas
+mesmas reamostragens do teste, e a diferença é significativa se o seu
+intervalo não contém zero.
+
+\paragraph{Mice.} O XGBoost supera a floresta em 7,4 pontos de $F_1$, e o
+intervalo da diferença exclui zero, mas por pouco ($+0{,}004$). Com só 15
+animais no teste, os intervalos de cada modelo têm cerca de 0,4 de
+amplitude, e a vantagem deve ser lida com cautela. O XGBoost também é mais
+barato (1,0~s contra 1,8~s), porque usa árvores de profundidade 2. Nenhum
+método de árvores alcança a regressão logística do 01 ($F_1$ 0,749).
+Isso é coerente com o 01, em que o lasso mostrou que a informação está
+espalhada por muitas proteínas: uma combinação linear de todas usa esse
+sinal de forma direta, enquanto cada árvore corta uma proteína por vez, com
+apenas 855 medições (57 animais) para aprender.
+
+\paragraph{CDC.} A floresta tem o maior $F_1$ (0,450), mas a diferença para
+o XGBoost (0,6 ponto) é significativa apenas no limite, e a diferença para
+a regressão logística do 01 é de 0,3 a 1,5 ponto. A diferença entre XGBoost
+e regressão logística nem é significativa. Com 50\,736 casos no teste, até
+1 ponto sai estatisticamente detectável, mas não muda nada na prática. O
+teste de McNemar~\cite{mcnemar1947} (usado no 01) dá $p \approx 0$ entre
+floresta e XGBoost, mas ele compara o número total de acertos, ou seja, a
+acurácia: a floresta acerta mais casos no total (0,791 contra 0,728) porque
+prevê ``diabetes'' menos vezes, enquanto o XGBoost encontra mais diabéticos
+(revocação 0,781 contra 0,615). São pontos diferentes do mesmo compromisso
+entre precisão e revocação, e não um modelo melhor que o outro.
+
+\paragraph{Custo.} Com desempenho equivalente, o custo decide. No CDC, um
+ajuste da floresta leva 25,9~s com um núcleo, contra 3,2~s do XGBoost (8
+vezes menos) e 0,1~s da regressão logística; a busca de hiperparâmetros
+levou cerca de 11 minutos na floresta e menos de 1 minuto no XGBoost (30
+combinações, 5 dobras, em paralelo). A floresta é cara porque cresce 300
+árvores sem limite de profundidade em 200 mil linhas, enquanto o XGBoost
+usa árvores de profundidade 6 com histogramas e metade das linhas por
+árvore. A floresta tem a vantagem de treinar suas árvores em paralelo, e o
+XGBoost paraleliza apenas dentro de cada árvore; mesmo assim, a diferença
+de desempenho não compensa o custo.
+
+\paragraph{Limitações.} Usamos uma única divisão entre treino e teste; no
+Mice, com 15 animais, outra divisão poderia mudar a ordem entre floresta e
+XGBoost. A busca aleatória testou 30 das combinações possíveis, e a curva
+do número de árvores no CDC não tem validação cruzada.
+
+\section{Conclusão}
+A árvore de decisão é legível e, no CDC, se reduz a uma regra de duas
+perguntas que chega perto dos melhores modelos; no Mice, porém, decora o
+treino e muda com pequenas perturbações dos dados. A floresta aleatória
+resolve essa variância pela média de árvores pouco correlacionadas, e o
+ganho satura em cerca de 50 árvores. O XGBoost, que soma árvores rasas em
+sequência, foi o melhor dos três no Mice e empatou com a floresta no CDC,
+com 8 vezes menos tempo de treino. Comparados ao 01, os métodos de árvores
+não trouxeram ganho relevante: no CDC, o limite está nos 21 atributos do
+questionário, e não no método; no Mice, a regressão logística continua à
+frente, e o que limita o desempenho é detectar o tratamento com memantina,
+não o genótipo nem o comportamento. Entre os dois \textit{ensembles}, o XGBoost é a melhor escolha:
+desempenho igual ou superior a um custo bem menor.
+
+\begin{thebibliography}{6}
+\bibitem{higuera2015} C. Higuera, K. J. Gardiner e K. J. Cios,
+``Self-organizing feature maps identify proteins critical to learning in a
+mouse model of Down syndrome'', \textit{PLoS ONE} \textbf{10}, e0129126
+(2015).
+\bibitem{sklearn} F. Pedregosa \textit{et al.}, ``Scikit-learn: machine
+learning in Python'', \textit{J. Mach. Learn. Res.} \textbf{12}, 2825
+(2011).
+\bibitem{breiman2001} L. Breiman, ``Random forests'', \textit{Mach. Learn.}
+\textbf{45}, 5 (2001).
+\bibitem{chen2016} T. Chen e C. Guestrin, ``XGBoost: a scalable tree
+boosting system'', em \textit{Proc. 22nd ACM SIGKDD} (2016), p. 785.
+\bibitem{efron1993} B. Efron e R. J. Tibshirani, \textit{An Introduction
+to the Bootstrap} (Chapman \& Hall, 1993).
+\bibitem{mcnemar1947} Q. McNemar, ``Note on the sampling error of the
+difference between correlated proportions or percentages'',
+\textit{Psychometrika} \textbf{12}, 153 (1947).
+\end{thebibliography}
+
+\end{document}
